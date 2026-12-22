@@ -1,6 +1,7 @@
 import ffmpeg from "ffmpeg-static";
 import { spawn } from "child_process";
 import { create as contentDisposition } from "content-disposition-header";
+import mime from "mime";
 
 import { env } from "../config.js";
 import { destroyInternalStream } from "./manage.js";
@@ -81,6 +82,8 @@ const render = async (res, streamInfo, ffargs, estimateMultiplier) => {
 
         res.setHeader('Connection', 'keep-alive');
         res.setHeader('Content-Disposition', contentDisposition(streamInfo.filename));
+        const contentType = mime.getType(streamInfo.filename);
+        if (contentType) res.setHeader('Content-Type', contentType);
 
         res.setHeader(
             'Estimated-Content-Length',
@@ -97,7 +100,7 @@ const render = async (res, streamInfo, ffargs, estimateMultiplier) => {
 }
 
 const remux = async (streamInfo, res) => {
-    const format = streamInfo.filename.split('.').pop();
+    const format = streamInfo.filename.split('.').pop()?.toLowerCase();
     const urls = Array.isArray(streamInfo.urls) ? streamInfo.urls : [streamInfo.urls];
     const args = urls.flatMap(url => ['-i', url]);
 
@@ -132,7 +135,7 @@ const remux = async (streamInfo, res) => {
     );
 
     if (format === 'mp4') {
-        args.push('-movflags', 'faststart+frag_keyframe+empty_moov');
+        args.push('-movflags', 'frag_keyframe+empty_moov+dash');
     }
 
     if (streamInfo.type !== 'mute' && streamInfo.isHLS && hlsExceptions.has(streamInfo.service)) {

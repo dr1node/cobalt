@@ -1,49 +1,133 @@
-import { request } from "undici";
+import { fetch } from "undici";
 import { Readable } from "node:stream";
 import { closeRequest, getHeaders, pipe } from "./shared.js";
 import { handleHlsPlaylist, isHlsResponse, probeInternalHLSTunnel } from "./internal-hls.js";
 
 const CHUNK_SIZE = BigInt(8e6); // 8 MB
+const YOUTUBE_CHUNK_SIZE = BigInt(1e6); // YouTube audio streams reject larger ranges.
 const min = (a, b) => a < b ? a : b;
 
 const serviceNeedsChunks = new Set(["youtube", "vk"]);
 
+function parseContentRange(value) {
+    const match = value?.match(/^bytes (\d+)-(\d+)\/(\d+)$/i);
+    if (!match) return null;
+
+    const start = BigInt(match[1]);
+    const end = BigInt(match[2]);
+    const size = BigInt(match[3]);
+    if (start > end || end >= size) return null;
+
+    return { start, end, size };
+}
+
+async function getContentInfo(url, headResponse, headers, dispatcher, signal) {
+    const headSize = headResponse.status === 200
+        ? BigInt(headResponse.headers.get('content-length') || '0')
+        : 0n;
+
+    if (headSize > 0n) {
+        return {
+            url: headResponse.url,
+            size: headSize,
+            contentType: headResponse.headers.get('content-type')
+        };
+    }
+
+    const response = await fetch(url, {
+        headers: { ...headers, Range: 'bytes=0-0', 'Accept-Encoding': 'identity' },
+        method: 'GET',
+        dispatcher,
+        signal
+    });
+
+    const range = parseContentRange(response.headers.get('content-range'));
+    const size = response.status === 206 && range?.start === 0n
+        ? range.size
+        : response.status === 200
+            ? BigInt(response.headers.get('content-length') || '0')
+            : 0n;
+
+    await response.body?.cancel();
+    return size > 0n
+        ? {
+            url: response.url,
+            size,
+            contentType: response.headers.get('content-type')
+        }
+        : null;
+}
+
 async function* readChunks(streamInfo, size) {
-    let read = 0n, chunksSinceTransplant = 0;
+    let read = 0n, chunksSinceTransplant = 0, chunkSize = CHUNK_SIZE;
     while (read < size) {
         if (streamInfo.controller.signal.aborted) {
             throw new Error("controller aborted");
         }
 
-        const chunk = await request(streamInfo.url, {
+        const chunk = await fetch(streamInfo.url, {
             headers: {
                 ...getHeaders(streamInfo.service),
-                Range: `bytes=${read}-${read + CHUNK_SIZE}`
+                Range: `bytes=${read}-${read + chunkSize - 1n}`,
+                'Accept-Encoding': 'identity'
             },
             dispatcher: streamInfo.dispatcher,
             signal: streamInfo.controller.signal,
-            maxRedirections: 4
         });
+        const body = chunk.body ? Readable.fromWeb(chunk.body) : null;
 
-        if (chunk.statusCode === 403 && chunksSinceTransplant >= 3 && streamInfo.transplant) {
+        const discardBody = () => {
+            if (!body) return;
+            body.on('error', () => {});
+            body.destroy();
+        };
+
+        if (chunk.status === 403 && chunksSinceTransplant >= 3 && streamInfo.transplant) {
             chunksSinceTransplant = 0;
+            discardBody();
             try {
                 await streamInfo.transplant(streamInfo.dispatcher);
                 continue;
             } catch {}
         }
 
-        chunksSinceTransplant++;
-
-        const expected = min(CHUNK_SIZE, size - read);
-        const received = BigInt(chunk.headers['content-length']);
-
-        if (received < expected / 2n) {
-            closeRequest(streamInfo.controller);
+        if (chunk.status === 403 && streamInfo.service === "youtube" && chunkSize > YOUTUBE_CHUNK_SIZE) {
+            discardBody();
+            chunkSize = YOUTUBE_CHUNK_SIZE;
+            continue;
         }
 
-        for await (const data of chunk.body) {
+        if (chunk.status !== 206) {
+            discardBody();
+            throw new Error(`upstream returned HTTP ${chunk.status}`);
+        }
+
+        chunksSinceTransplant++;
+
+        const range = parseContentRange(chunk.headers.get('content-range'));
+        const expected = min(chunkSize, size - read);
+        const received = range && range.start === read && range.size === size
+            ? range.end - range.start + 1n
+            : 0n;
+        const contentLength = chunk.headers.get('content-length');
+        if (
+            !received
+            || received > expected
+            || (contentLength && BigInt(contentLength) !== received)
+            || !body
+        ) {
+            discardBody();
+            throw new Error("upstream returned an invalid byte range");
+        }
+
+        let streamed = 0n;
+        for await (const data of body) {
+            streamed += BigInt(data.length);
             yield data;
+        }
+
+        if (streamed !== received) {
+            throw new Error("upstream returned an incomplete byte range");
         }
 
         read += received;
@@ -74,13 +158,21 @@ async function handleChunkedStream(streamInfo, res) {
             } else break;
         }
 
-        const size = BigInt(req.headers.get('content-length'));
+        const contentInfo = await getContentInfo(
+            streamInfo.url,
+            req,
+            getHeaders(streamInfo.service),
+            streamInfo.dispatcher,
+            signal
+        );
 
-        if (req.status !== 200 || !size) {
+        if (!contentInfo) {
+            res.status(502);
             return cleanup();
         }
+        streamInfo.url = contentInfo.url;
 
-        const generator = readChunks(streamInfo, size);
+        const generator = readChunks(streamInfo, contentInfo.size);
 
         const abortGenerator = () => {
             generator.return();
@@ -90,14 +182,28 @@ async function handleChunkedStream(streamInfo, res) {
         signal.addEventListener('abort', abortGenerator);
 
         const stream = Readable.from(generator);
+        stream.on('error', (error) => {
+            if (!signal.aborted) {
+                console.error(
+                    "internal chunked stream failed:",
+                    error instanceof Error ? error.message : String(error)
+                );
+            }
+            closeRequest(streamInfo.controller);
+            if (res.headersSent) {
+                res.destroy();
+            } else {
+                res.status(502);
+                res.end();
+            }
+        });
 
-        for (const headerName of ['content-type', 'content-length']) {
-            const headerValue = req.headers.get(headerName);
-            if (headerValue) res.setHeader(headerName, headerValue);
-        }
+        if (contentInfo.contentType) res.setHeader('content-type', contentInfo.contentType);
+        res.setHeader('content-length', contentInfo.size.toString());
 
         pipe(stream, res, cleanup);
     } catch {
+        if (!res.headersSent) res.status(502);
         cleanup();
     }
 }
@@ -160,10 +266,10 @@ export async function probeInternalTunnel(streamInfo) {
         const signal = AbortSignal.timeout(3000);
         const headers = {
             ...Object.fromEntries(streamInfo.headers || []),
-            ...getHeaders(streamInfo.service),
-            host: undefined,
-            range: undefined
+            ...getHeaders(streamInfo.service)
         };
+        delete headers.host;
+        delete headers.range;
 
         if (streamInfo.isHLS) {
             return probeInternalHLSTunnel({
@@ -173,21 +279,20 @@ export async function probeInternalTunnel(streamInfo) {
             });
         }
 
-        const response = await request(streamInfo.url, {
+        const response = await fetch(streamInfo.url, {
             method: 'HEAD',
             headers,
             dispatcher: streamInfo.dispatcher,
-            signal,
-            maxRedirections: 16
+            signal
         });
 
-        if (response.statusCode !== 200)
-            throw "status is not 200 OK";
-
-        const size = +response.headers['content-length'];
-        if (isNaN(size))
-            throw "content-length is not a number";
-
-        return size;
+        const contentInfo = await getContentInfo(
+            streamInfo.url,
+            response,
+            headers,
+            streamInfo.dispatcher,
+            signal
+        );
+        return contentInfo ? Number(contentInfo.size) : undefined;
     } catch {}
 }
