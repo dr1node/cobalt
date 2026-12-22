@@ -20,18 +20,23 @@ const pack = findFile('package.json');
 
 const readGit = (filename) => {
     if (!root) {
-        throw 'no git repository root found';
+        return null;
     }
 
     return readFile(join(root, filename), 'utf8');
 }
 
 export const getCommit = async () => {
+    if (process.env.RAILWAY_GIT_COMMIT_SHA) {
+        return process.env.RAILWAY_GIT_COMMIT_SHA;
+    }
+
     return (await readGit('.git/logs/HEAD'))
             ?.split('\n')
             ?.filter(String)
             ?.pop()
-            ?.split(' ')[1];
+            ?.split(' ')[1]
+            || 'unknown';
 }
 
 export const getBranch = async () => {
@@ -43,12 +48,21 @@ export const getBranch = async () => {
         return process.env.WORKERS_CI_BRANCH;
     }
 
+    if (process.env.RAILWAY_GIT_BRANCH) {
+        return process.env.RAILWAY_GIT_BRANCH;
+    }
+
     return (await readGit('.git/HEAD'))
             ?.replace(/^ref: refs\/heads\//, '')
-            ?.trim();
+            ?.trim()
+            || 'unknown';
 }
 
 export const getRemote = async () => {
+    if (process.env.RAILWAY_GIT_REPO_OWNER && process.env.RAILWAY_GIT_REPO_NAME) {
+        return `${process.env.RAILWAY_GIT_REPO_OWNER}/${process.env.RAILWAY_GIT_REPO_NAME}`;
+    }
+
     let remote = (await readGit('.git/config'))
                     ?.split('\n')
                     ?.find(line => line.includes('url = '))
@@ -63,7 +77,7 @@ export const getRemote = async () => {
     remote = remote?.replace(/\.git$/, '');
 
     if (!remote) {
-        throw 'could not parse remote';
+        return 'unknown';
     }
 
     return remote;
